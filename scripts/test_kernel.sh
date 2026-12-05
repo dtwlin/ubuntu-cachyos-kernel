@@ -115,7 +115,8 @@ JSON_OUT="${OUT_DIR}/test-${KVER}${SUFFIX}.json"
 TXT_OUT="${OUT_DIR}/test-${KVER}${SUFFIX}.txt"
 METRICS_FILE="$(mktemp)"
 TMP_WORK="$(mktemp -d)"
-trap 'rm -rf "${METRICS_FILE}" "${TMP_WORK}"' EXIT
+DISK_WORK="$(mktemp -d /var/tmp/kernel-test.XXXXXX)"
+trap 'rm -rf "${METRICS_FILE}" "${TMP_WORK}" "${DISK_WORK}"' EXIT
 
 START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 PRE_TAINTED="$(cat /proc/sys/kernel/tainted)"
@@ -189,7 +190,7 @@ done
 
 echo ""
 echo "==> 2. Built-in Kernel Correctness & Data-Integrity Smoke Tests"
-python3 - "${TMP_WORK}" <<'PYEOF'
+python3 - "${DISK_WORK}" <<'PYEOF'
 import hashlib, mmap, os, select, signal, subprocess, sys, threading, time
 
 tmp = sys.argv[1]
@@ -269,7 +270,7 @@ record_check "PASS" "builtin_smoke" "pipe/epoll/timer/signal/mmap/futex/fsync-sh
 
 # Optional bpftrace tracepoint smoke test when running as root
 if [ "$(id -u)" -eq 0 ] && command -v bpftrace >/dev/null 2>&1; then
-    if timeout 15 bpftrace -e 'tracepoint:syscalls:sys_enter_getpid { printf("ok\n"); exit(); }' >/dev/null 2>&1; then
+    if timeout 15 bpftrace -e 'tracepoint:syscalls:sys_enter_read { printf("ok\n"); exit(); }' >/dev/null 2>&1; then
         echo "    OK: bpftrace tracepoint attach & trigger"
         record_check "PASS" "bpftrace_tracepoint" "ok"
     else
@@ -411,11 +412,15 @@ if [ "${RUN_STRESS}" = "yes" ]; then
     echo ""
     echo "==> 5. Stress & Tail-Latency Suites (--stress)"
     if command -v stress-ng >/dev/null 2>&1; then
-        echo "    Running stress-ng (--class os --seq 4 --timeout 5s --verify)..."
-        if stress-ng --class os --seq 4 --timeout 5s --metrics-brief --verify; then
-            record_check "PASS" "stress_ng_os" "passed with --verify"
+        echo "    Running stress-ng (15s concurrent kernel mix with --verify)..."
+        if stress-ng \
+            --cpu 4 --fork 4 --switch 4 --pipe 4 --futex 4 \
+            --mmap 4 --fault 4 --vm 2 --vm-bytes 256M \
+            --pthread 4 --timer 4 --urandom 4 --zlib 2 \
+            --timeout 15s --metrics-brief --verify; then
+            record_check "PASS" "stress_ng_kernel" "passed 15s concurrent mix with --verify"
         else
-            record_check "FAIL" "stress_ng_os" "non-zero exit"
+            record_check "FAIL" "stress_ng_kernel" "non-zero exit"
         fi
     else
         echo "    stress-ng not installed (install via: sudo apt install stress-ng)"
@@ -446,16 +451,18 @@ if [ "${RUN_IO}" = "yes" ]; then
     echo ""
     echo "==> 6. Storage I/O Latency & Throughput (--io)"
     if command -v fio >/dev/null 2>&1; then
-        FIO_FILE="${TMP_WORK}/fio-test.dat"
-        echo "    Running 4k randread QD1 & QD32 + 1M seqread/seqwrite (512 MiB scratch)..."
-        FIO_JSON="$(fio --name=randread_qd1 --filename="${FIO_FILE}" --size=512M --rw=randread --bs=4k --iodepth=1 --ioengine=io_uring --direct=1 --runtime=10 --time_based \
+        FIO_FILE="${DISK_WORK}/fio-test.dat"
+        FIO_JSON_FILE="${TMP_WORK}/fio.json"
+        echo "    Running 4k randread QD1 & QD32 + 1M seqread/seqwrite (512 MiB on /var/tmp)..."
+        fio --name=randread_qd1 --filename="${FIO_FILE}" --size=512M --rw=randread --bs=4k --iodepth=1 --ioengine=io_uring --direct=1 --runtime=10 --time_based \
             --name=randread_qd32 --filename="${FIO_FILE}" --size=512M --rw=randread --bs=4k --iodepth=32 --ioengine=io_uring --direct=1 --runtime=10 --time_based --stonewall \
             --name=seqread --filename="${FIO_FILE}" --size=512M --rw=read --bs=1M --iodepth=8 --ioengine=io_uring --direct=1 --runtime=8 --time_based --stonewall \
             --name=seqwrite --filename="${FIO_FILE}" --size=512M --rw=write --bs=1M --iodepth=8 --ioengine=io_uring --direct=1 --runtime=8 --time_based --stonewall \
-            --output-format=json)"
-        python3 - "${FIO_JSON}" "${METRICS_FILE}" <<'PYEOF'
+            --output-format=json --output="${FIO_JSON_FILE}"
+        python3 - "${FIO_JSON_FILE}" "${METRICS_FILE}" <<'PYEOF'
 import json, sys
-d = json.loads(sys.argv[1])
+with open(sys.argv[1]) as f:
+    d = json.load(f)
 jobs = {j["jobname"]: j for j in d["jobs"]}
 lat_us = jobs["randread_qd1"]["read"]["clat_ns"]["mean"] / 1000.0
 iops32 = jobs["randread_qd32"]["read"]["iops"]
@@ -531,6 +538,10 @@ report = {
 with open(json_out, "w") as out:
     json.dump(report, out, indent=2)
 PYEOF
+
+if [ -n "${SUDO_USER:-}" ]; then
+    chown "${SUDO_USER}:${SUDO_USER}" "${JSON_OUT}" "${TXT_OUT}" 2>/dev/null || true
+fi
 
 echo ""
 echo "========================================================================"
