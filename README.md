@@ -125,6 +125,9 @@ sudo apt install -y \
   clang lld llvm build-essential bc bison flex \
   libssl-dev libelf-dev zlib1g-dev dwarves cpio zstd \
   debhelper dpkg-dev rsync python3 git sbsigntool mokutil
+
+# Optional: kernel testing, stress, wakeup-latency, and disk I/O benchmark tools
+sudo apt install -y linux-perf stress-ng rt-tests fio
 ```
 
 Recommended free disk space:
@@ -182,7 +185,7 @@ Recommended free disk space:
    journalctl -b -p err --no-pager -n 25
    mokutil --sb-state
    ```
-   Also smoke-test your desktop environment, audio, Wi-Fi/Ethernet, Bluetooth, Snaps/Flatpaks, and suspend/resume.
+   Also run `./scripts/test_kernel.sh` (or `sudo ./scripts/test_kernel.sh --stress --io --tag full` for full stress, RT latency, and SSD I/O verification — see [Testing, Stress Verification & A/B Benchmarking](#testing-stress-verification--ab-benchmarking)) and smoke-test your desktop environment, audio, Wi-Fi/Ethernet, Bluetooth, Snaps/Flatpaks, and suspend/resume.
 
 ### Phase B — Runtime Tweaks (Optional, after Checkpoint A passes)
 
@@ -222,19 +225,32 @@ sudo ./scripts/promote_default_kernel.sh <TARGET_KVER> 5    # 5s menu
 
 ### Testing, Stress Verification & A/B Benchmarking
 
-Run the built-in test suite after booting a new kernel (unprivileged, ~30–60s):
+#### Quick Verification (unprivileged, ~30–60s)
 ```bash
 ./scripts/test_kernel.sh
 ```
-This checks kernel health (`tainted=0`, zero `Vulnerable` CPU mitigations, LSMs, BTF), runs built-in pipe/epoll/timer/signal/mmap/futex/SHA-256 integrity checks, compiles and runs fast out-of-tree Linux `kselftest` core ABI tests (`rseq`, `futex`, `pidfd` without dirtying `linux/`), runs `perf bench` microbenchmarks (`syscall`, `sched`, `futex`, `epoll`, `mem`), and verifies zero kernel `BUG`/`Oops`/`Call Trace`/taint occurred during the run.
+Checks kernel health (`tainted=0`, zero `Vulnerable` CPU mitigations, LSMs, BTF), runs built-in pipe/epoll/timer/signal/mmap/futex + 32 MiB real-disk `/var/tmp` `fsync`/`zstd` SHA-256 checks, compiles and runs 11 fast out-of-tree Linux `kselftest` core ABI tests (`rseq`, `futex`, `pidfd` without dirtying `linux/`), runs `perf bench` microbenchmarks (`syscall`, `sched`, `futex`, `epoll`, `mem`), and verifies zero kernel `BUG`/`Oops`/`Call Trace`/taint occurred during the run.
 
-Optional deeper suites (install `sudo apt install stress-ng rt-tests fio` first):
+#### Full Stress, Wakeup-Latency & Storage I/O Suite (~90s, recommended before promoting)
+Install the optional test tools once, then run with `sudo` (so RT-priority `cyclictest` and the `bpftrace` tracepoint check are included; output files in `out/` are automatically `chown`ed back to `$SUDO_USER`):
 ```bash
-./scripts/test_kernel.sh --stress --io
+sudo apt install -y linux-perf stress-ng rt-tests fio
+sudo ./scripts/test_kernel.sh --stress --io --tag full
+```
+In addition to everything in the quick run, `--stress --io` executes:
+- **`stress-ng --verify` (15s concurrent mix, 44 stressors):** desktop-safe concurrent kernel stress (`cpu`, `fork`, `switch`, `pipe`, `futex`, `mmap`, `fault`, `vm`, `pthread`, `timer`, `urandom`, `zlib`) with data-integrity verification — avoids destructive root stressors like `oom-pipe`/`klog`.
+- **`hackbench` + `cyclictest` (`rt-tests`):** scheduler throughput (`8x500`) and 15-second RT priority-90 max wakeup jitter (µs) across all CPUs.
+- **`fio` (`io_uring`, `O_DIRECT` on `/var/tmp`):** 4k random-read QD1 avg latency, 4k random-read QD32 IOPS, and 1M sequential read/write on real storage (using `/var/tmp` so systems with `tmpfs` `/tmp` don't hit `O_DIRECT` `EINVAL`).
+- **`bpftrace` tracepoint check** (when `bpftrace` is installed and running as root).
+- **Post-test kernel integrity gate:** fails if `/proc/sys/kernel/tainted` changed or any `BUG:`/`Oops:`/`Call Trace:`/lockup/SLUB error appeared in `journalctl -k` during the run.
+
+Results are written to `out/test-<kver>-full.{json,txt}`. You can also run additional `kselftest` targets explicitly:
+```bash
 ./scripts/test_kernel.sh --kselftest "futex rseq pidfd"
 ```
 
-To compare performance apples-to-apples against your stock distro kernel (or a previous custom kernel), run `./scripts/test_kernel.sh` on both kernels and compare the saved JSON reports:
+#### Optional A/B Comparison Across Kernels
+To compare performance against your stock distro kernel (or a previous custom kernel), run `test_kernel.sh` on both kernels and compare the saved JSON reports:
 ```bash
 ./scripts/test_kernel.sh --compare out/test-<stock-kver>.json out/test-<custom-kver>.json
 ```
@@ -251,7 +267,7 @@ To compare performance apples-to-apples against your stock distro kernel (or a p
      ```
   2. Carry forward your last proven config via `./scripts/configure_kernel_v2.sh --base out/config-<PREV_KVER>` (`olddefconfig` + invariant audit). On major series bumps (e.g., `7.3` → `7.4`), also review `out/config-diff-v2.txt` against upstream CachyOS/Ubuntu configs for new drivers or CPU mitigations.
   3. Run `build_deb.sh`, `verify_artifacts.sh <NEW_KVER>`, and `sudo install_and_sign.sh <NEW_KVER> "$(uname -r)"`.
-  4. Test-boot via `grub-reboot`, verify health, and promote with `sudo promote_default_kernel.sh <NEW_KVER>`.
+  4. Test-boot via `grub-reboot`, verify with `sudo ./scripts/test_kernel.sh --stress --io --tag full`, and promote with `sudo ./scripts/promote_default_kernel.sh <NEW_KVER>`.
 - **Pruning old custom kernels:** Keep at least **3 kernels** in `/boot` (current custom + previous working custom + stock distro). Once a new kernel has been stable for several days, purge only the oldest custom kernel:
   ```bash
   sudo apt purge linux-image-<OLD_CUSTOM_KVER> linux-headers-<OLD_CUSTOM_KVER>
