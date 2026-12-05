@@ -1,0 +1,21 @@
+# Upstream kernel & patch Git clones (created by scripts/sync_sources.sh)
+/linux/
+/linux-cachyos/
+/kernel-patches/
+
+# Build outputs, .deb packages, logs, and config snapshots
+/out/
+
+# Per-machine local overrides (copy/override keys from config.env)
+/config.local.env
+
+# Packaging / temporary artifacts
+*.deb
+*.buildinfo
+*.changes
+*.log
+*.img
+*.bak
+*.swp
+*~
+.DS_Store
