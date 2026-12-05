@@ -39,7 +39,8 @@ The pipeline starts from your running distro `.config` (preserving hardware driv
     ├── verify_artifacts.sh         # Unprivileged: pre-boot gates (banner, BTF/ORC, compiler flags, objtool, lsmod)
     ├── install_and_sign.sh         # sudo: side-by-side install, pin fallback first, MOK sign, initramfs verify
     ├── apply_runtime_tweaks.sh     # sudo (--dry-run unprivileged): sysctl, SSD I/O udev rule, audit=0 (+ --undo)
-    └── promote_default_kernel.sh   # sudo: promote verified kernel to GRUB default & set menu timeout
+    ├── promote_default_kernel.sh   # sudo: promote verified kernel to GRUB default & set menu timeout
+    └── test_kernel.sh              # Unprivileged (optional sudo): health, kselftest, perf bench, stress/IO & --compare
 ```
 
 Generated directories (automatically ignored by `.gitignore`):
@@ -215,6 +216,27 @@ Once Checkpoints A and B pass, promote the verified kernel as persistent GRUB de
 sudo ./scripts/promote_default_kernel.sh <TARGET_KVER>      # 1s menu
 # Or keep a longer menu timeout:
 sudo ./scripts/promote_default_kernel.sh <TARGET_KVER> 5    # 5s menu
+```
+
+---
+
+### Testing, Stress Verification & A/B Benchmarking
+
+Run the built-in test suite after booting a new kernel (unprivileged, ~30–60s):
+```bash
+./scripts/test_kernel.sh
+```
+This checks kernel health (`tainted=0`, zero `Vulnerable` CPU mitigations, LSMs, BTF), runs built-in pipe/epoll/timer/signal/mmap/futex/SHA-256 integrity checks, compiles and runs fast out-of-tree Linux `kselftest` core ABI tests (`rseq`, `futex`, `pidfd` without dirtying `linux/`), runs `perf bench` microbenchmarks (`syscall`, `sched`, `futex`, `epoll`, `mem`), and verifies zero kernel `BUG`/`Oops`/`Call Trace`/taint occurred during the run.
+
+Optional deeper suites (install `sudo apt install stress-ng rt-tests fio` first):
+```bash
+./scripts/test_kernel.sh --stress --io
+./scripts/test_kernel.sh --kselftest "futex rseq pidfd"
+```
+
+To compare performance apples-to-apples against your stock distro kernel (or a previous custom kernel), run `./scripts/test_kernel.sh` on both kernels and compare the saved JSON reports:
+```bash
+./scripts/test_kernel.sh --compare out/test-<stock-kver>.json out/test-<custom-kver>.json
 ```
 
 ---
